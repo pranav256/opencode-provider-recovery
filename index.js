@@ -4,7 +4,8 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { Plugin } from "@opencode/plugin";
 
-const XINGCHI_PROVIDER_ID = "xingchiapi";
+export const MANAGED_PROVIDER_IDS = Object.freeze(["xingchiapi", "omniai"]);
+const MANAGED_PROVIDERS = new Set(MANAGED_PROVIDER_IDS);
 const RETRY_WINDOW_MS = 30 * 60 * 1000;
 const SLOT_LEASE_TTL_MS = RETRY_WINDOW_MS + 180000;
 const CROSS_PROCESS_POLL_MS = 60;
@@ -14,6 +15,10 @@ const CROSS_PROCESS_POLL_MS = 60;
 export const TURN_LIMIT = 99;
 export const MAX_COMPLETED_TURNS = TURN_LIMIT - 1;
 export const CONCURRENCY_LIMIT = 10;
+export const PROVIDER_CONCURRENCY_LIMITS = Object.freeze({
+  xingchiapi: 10,
+  omniai: 5,
+});
 
 function details(value) {
   let error = value?.error ?? value?.response?.error ?? value;
@@ -55,11 +60,12 @@ function overflow(message = "maximum context length exceeded: compact history be
   return { code: "context_length_exceeded", message };
 }
 
-function defaultSlotDir() {
+function defaultSlotDir(providerID = "xingchiapi") {
   const stateHome = process.env.XDG_STATE_HOME;
-  return stateHome
+  const base = stateHome
     ? path.join(stateHome, "opencode", "xingchi-concurrency")
     : path.join(os.tmpdir(), "opencode-xingchi-concurrency");
+  return path.join(base, providerID);
 }
 
 function isPidAlive(pid) {
@@ -443,148 +449,168 @@ export default Plugin.define({
     const lifetime = new AbortController();
     const registrations = [];
     const sessionTurns = new Map();
-    const limiter = createConcurrencyLimiter();
+    const limiters = new Map(
+      MANAGED_PROVIDER_IDS.map((providerID) => [
+        providerID,
+        createConcurrencyLimiter({
+          limit: PROVIDER_CONCURRENCY_LIMITS[providerID] ?? CONCURRENCY_LIMIT,
+          slotDir: defaultSlotDir(providerID),
+        }),
+      ]),
+    );
     const requestLeases = new WeakMap();
     const primarySessionLeases = new Map();
 
-    const getState = (sessionID) => {
-      let state = sessionTurns.get(sessionID);
+    const getState = (providerID, sessionID) => {
+      const key = `${providerID}:${sessionID}`;
+      let state = sessionTurns.get(key);
       if (!state) {
         state = { windowAssistants: 0, completedResponses: 0 };
-        sessionTurns.set(sessionID, state);
+        sessionTurns.set(key, state);
       }
       return state;
     };
 
-    const releasePrimaryLease = (sessionID) => {
-      const existing = primarySessionLeases.get(sessionID);
+    const releasePrimaryLease = (providerID, sessionID) => {
+      const key = `${providerID}:${sessionID}`;
+      const existing = primarySessionLeases.get(key);
       if (existing) {
-        primarySessionLeases.delete(sessionID);
+        primarySessionLeases.delete(key);
         existing.release();
       }
     };
 
     registrations.push(await ctx.provider.transform((edit) => {
-      const record = typeof edit.get === "function" ? edit.get(XINGCHI_PROVIDER_ID) : undefined;
-      if (typeof edit.get === "function" && !record) return;
-      edit.update(XINGCHI_PROVIDER_ID, (provider) => {
-        provider.settings = {
-          ...provider.settings,
-          headerTimeout: RETRY_WINDOW_MS + 120000,
-          compaction: { type: "summary" },
-        };
-        const headers = { ...provider.headers };
-        if (headers["User-Agent"] === "Cursor/0.45.0") delete headers["User-Agent"];
-        provider.headers = headers;
-      });
-      const modelIDs = record?.models ? Array.from(record.models.keys()) : ["gpt-6.1-sol"];
-      for (const modelID of modelIDs) {
-        edit.models.update(XINGCHI_PROVIDER_ID, modelID, (model) => {
-          model.limit = {
-            ...model.limit,
-            context: model.limit?.context ?? 1000000,
-            output: model.limit?.output ?? 8192,
+      for (const providerID of MANAGED_PROVIDER_IDS) {
+        const record = typeof edit.get === "function" ? edit.get(providerID) : undefined;
+        if (typeof edit.get === "function" && !record) continue;
+        edit.update(providerID, (provider) => {
+          provider.settings = {
+            ...provider.settings,
+            headerTimeout: RETRY_WINDOW_MS + 120000,
+            compaction: { type: "summary" },
           };
-          model.settings = { ...model.settings, store: false, compaction: { type: "summary" } };
+          const headers = { ...provider.headers };
+          if (headers["User-Agent"] === "Cursor/0.45.0") delete headers["User-Agent"];
+          provider.headers = headers;
         });
+        const modelIDs = record?.models ? Array.from(record.models.keys()) : ["gpt-6.1-sol"];
+        for (const modelID of modelIDs) {
+          edit.models.update(providerID, modelID, (model) => {
+            model.limit = {
+              ...model.limit,
+              context: model.limit?.context ?? 1000000,
+              output: model.limit?.output ?? 8192,
+            };
+            model.settings = { ...model.settings, store: false, compaction: { type: "summary" } };
+          });
+        }
       }
     }));
 
-    registrations.push(await ctx.session.hook("context", (event) => {
-      if (event.model?.providerID !== XINGCHI_PROVIDER_ID) return;
-      const assistantCount = Array.isArray(event.messages)
-        ? event.messages.filter((m) => m?.role === "assistant").length
-        : 0;
-      const state = getState(event.sessionID);
-      if (assistantCount < state.windowAssistants) {
-        // Completed compaction (or revert) shrank the active message window.
-        state.completedResponses = assistantCount;
-      }
-      state.windowAssistants = assistantCount;
-    }, { providerID: XINGCHI_PROVIDER_ID }));
+    for (const providerID of MANAGED_PROVIDER_IDS) {
+      const limiter = limiters.get(providerID);
 
-    registrations.push(await ctx.session.hook("http.request", async (event) => {
-      if (event.model?.providerID !== XINGCHI_PROVIDER_ID || event.response) return;
-      if (event.kind === "primary") {
-        const state = getState(event.sessionID);
-        const trackedTurns = Math.max(state.windowAssistants, state.completedResponses);
-        const guarded = await guardRequest(event.request, trackedTurns);
-        if (guarded) {
-          event.response = guarded;
+      registrations.push(await ctx.session.hook("context", (event) => {
+        if (!MANAGED_PROVIDERS.has(event.model?.providerID)) return;
+        const pid = event.model.providerID;
+        const assistantCount = Array.isArray(event.messages)
+          ? event.messages.filter((m) => m?.role === "assistant").length
+          : 0;
+        const state = getState(pid, event.sessionID);
+        if (assistantCount < state.windowAssistants) {
+          // Completed compaction (or revert) shrank the active message window.
+          state.completedResponses = assistantCount;
+        }
+        state.windowAssistants = assistantCount;
+      }, { providerID }));
+
+      registrations.push(await ctx.session.hook("http.request", async (event) => {
+        if (!MANAGED_PROVIDERS.has(event.model?.providerID) || event.response) return;
+        const pid = event.model.providerID;
+        if (event.kind === "primary") {
+          const state = getState(pid, event.sessionID);
+          const trackedTurns = Math.max(state.windowAssistants, state.completedResponses);
+          const guarded = await guardRequest(event.request, trackedTurns);
+          if (guarded) {
+            event.response = guarded;
+            return;
+          }
+          // Release any stale primary lease from an earlier pre-response network throw.
+          releasePrimaryLease(pid, event.sessionID);
+        }
+        const signals = [lifetime.signal, event.request?.signal].filter(Boolean);
+        const lease = await limiter.acquire({
+          signal: signals.length === 1 ? signals[0] : AbortSignal.any(signals),
+          onRelease: () => {
+            const key = `${pid}:${event.sessionID}`;
+            if (event.kind === "primary" && primarySessionLeases.get(key) === lease) {
+              primarySessionLeases.delete(key);
+            }
+          },
+        });
+        requestLeases.set(event.request, lease);
+        if (event.kind === "primary") {
+          primarySessionLeases.set(`${pid}:${event.sessionID}`, lease);
+        }
+      }, { providerID }));
+
+      registrations.push(await ctx.session.hook("http.response", async (event) => {
+        const lease = requestLeases.get(event.request);
+        if (lease) requestLeases.delete(event.request);
+
+        if (!MANAGED_PROVIDERS.has(event.model?.providerID)) {
+          lease?.release();
           return;
         }
-        // Release any stale primary lease from an earlier pre-response network throw.
-        releasePrimaryLease(event.sessionID);
-      }
-      const signals = [lifetime.signal, event.request?.signal].filter(Boolean);
-      const lease = await limiter.acquire({
-        signal: signals.length === 1 ? signals[0] : AbortSignal.any(signals),
-        onRelease: () => {
-          if (event.kind === "primary" && primarySessionLeases.get(event.sessionID) === lease) {
-            primarySessionLeases.delete(event.sessionID);
-          }
-        },
-      });
-      requestLeases.set(event.request, lease);
-      if (event.kind === "primary") {
-        primarySessionLeases.set(event.sessionID, lease);
-      }
-    }, { providerID: XINGCHI_PROVIDER_ID }));
+        const pid = event.model.providerID;
+        if (
+          event.kind === "primary"
+          && event.response?.ok
+          && event.response.headers.get("x-xingchi-recovery") !== "1"
+        ) {
+          getState(pid, event.sessionID).completedResponses += 1;
+        }
+        const processed = await responseResult(event.request, event.response, event.kind === "primary");
+        event.response = wrapResponseStream(processed, lease);
+      }, { providerID }));
 
-    registrations.push(await ctx.session.hook("http.response", async (event) => {
-      const lease = requestLeases.get(event.request);
-      if (lease) requestLeases.delete(event.request);
+      registrations.push(await ctx.aisdk.hook("sdk", (event) => {
+        if (!MANAGED_PROVIDERS.has(event.model?.providerID)) return;
+        event.options.headerTimeout = RETRY_WINDOW_MS + 120000;
+        event.options.store = false;
+        if (typeof event.options.baseURL === "string") {
+          event.options.fetch = recoveryFetch(
+            event.options.fetch ?? globalThis.fetch,
+            event.options.baseURL,
+            lifetime,
+            limiter,
+          );
+        }
+      }, { providerID }));
 
-      if (event.model?.providerID !== XINGCHI_PROVIDER_ID) {
-        lease?.release();
-        return;
-      }
-      if (
-        event.kind === "primary"
-        && event.response?.ok
-        && event.response.headers.get("x-xingchi-recovery") !== "1"
-      ) {
-        getState(event.sessionID).completedResponses += 1;
-      }
-      const processed = await responseResult(event.request, event.response, event.kind === "primary");
-      event.response = wrapResponseStream(processed, lease);
-    }, { providerID: XINGCHI_PROVIDER_ID }));
-
-    registrations.push(await ctx.aisdk.hook("sdk", (event) => {
-      if (event.model?.providerID !== XINGCHI_PROVIDER_ID) return;
-      event.options.headerTimeout = RETRY_WINDOW_MS + 120000;
-      event.options.store = false;
-      if (typeof event.options.baseURL === "string") {
-        event.options.fetch = recoveryFetch(
-          event.options.fetch ?? globalThis.fetch,
-          event.options.baseURL,
-          lifetime,
-          limiter,
-        );
-      }
-    }, { providerID: XINGCHI_PROVIDER_ID }));
-
-    registrations.push(await ctx.session.hook("retry", (event) => {
-      if (event.model?.providerID !== XINGCHI_PROVIDER_ID) return;
-      releasePrimaryLease(event.sessionID);
-      if (compactionRequired(event.error, true)) {
-        event.decision = { retry: false };
-        return;
-      }
-      if (terminalError({ code: event.error.type, message: event.error.message })) {
-        event.decision = { retry: false };
-        return;
-      }
-      if (concurrencyError({ code: event.error.type, message: event.error.message }) && event.attempt <= 30) {
-        const baseDelay = Math.min(15000, 1000 * (1.5 ** Math.min(event.attempt, 6)));
-        const jitter = Math.floor(Math.random() * 1000);
-        event.decision = { retry: true, delay: Math.round(baseDelay + jitter) };
-      }
-    }, { providerID: XINGCHI_PROVIDER_ID }));
+      registrations.push(await ctx.session.hook("retry", (event) => {
+        if (!MANAGED_PROVIDERS.has(event.model?.providerID)) return;
+        releasePrimaryLease(event.model.providerID, event.sessionID);
+        if (compactionRequired(event.error, true)) {
+          event.decision = { retry: false };
+          return;
+        }
+        if (terminalError({ code: event.error.type, message: event.error.message })) {
+          event.decision = { retry: false };
+          return;
+        }
+        if (concurrencyError({ code: event.error.type, message: event.error.message }) && event.attempt <= 30) {
+          const baseDelay = Math.min(15000, 1000 * (1.5 ** Math.min(event.attempt, 6)));
+          const jitter = Math.floor(Math.random() * 1000);
+          event.decision = { retry: true, delay: Math.round(baseDelay + jitter) };
+        }
+      }, { providerID }));
+    }
 
     return async () => {
       lifetime.abort();
-      limiter.releaseAll();
+      for (const limiter of limiters.values()) limiter.releaseAll();
       primarySessionLeases.clear();
       sessionTurns.clear();
       await Promise.all(registrations.map((registration) => registration.dispose()));

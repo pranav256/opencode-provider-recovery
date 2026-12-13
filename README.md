@@ -1,12 +1,12 @@
-# opencode-xingchi-recovery
+# opencode-provider-recovery
 
-An [OpenCode](https://opencode.ai) v2 plugin that handles **XingchiAPI** (`xingchiapi`) provider limits cleanly during long unattended or multi-agent runs:
+An [OpenCode](https://opencode.ai) v2 plugin that handles **XingchiAPI** (`xingchiapi`) and **OmniAI** (`omniai`) provider limits cleanly during long unattended or multi-agent runs:
 
-1. **Turn-99 auto-compaction (`TURN_LIMIT = 99`)** — XingchiAPI enforces a hard 100-model-turn cap per conversation window. The plugin triggers OpenCode's native compaction on the **99th model turn** (after 98 completed turns), reserving room for the summary request so sessions compact and resume automatically instead of failing at 100.
+1. **Turn-99 auto-compaction (`TURN_LIMIT = 99`)** — Relays enforce a hard 100-model-turn cap per conversation window. The plugin triggers OpenCode's native compaction on the **99th model turn** (after 98 completed turns), reserving room for the summary request so sessions compact and resume automatically instead of failing at 100.
 2. **Model-turn counting (not raw input items)** — Counts actual model turns across `body.input`, OpenCode's `session.hook("context")` message window, and completed `http.response` calls. Tool-heavy steps with many `function_call` / `function_call_output` items no longer cause premature compaction every few turns.
-3. **10-concurrency limit protection (`CONCURRENCY_LIMIT = 10`)** — Combines an in-process FIFO semaphore with a cross-process lock-slot pool (`slot-0.lock` .. `slot-9.lock`, with dead-PID and stale-lease reclamation) so subagents, auxiliary `title`/`compaction` requests, and separate local OpenCode processes queue instead of hitting `Concurrency limit exceeded for user`. Holds each slot until the SSE stream finishes or cancels, and adds jittered retry backoff in `session.hook("retry")` if an upstream concurrency limit still occurs.
+3. **Per-provider concurrency limiting (`xingchiapi: 10`, `omniai: 5`)** — Combines an in-process FIFO semaphore with independent cross-process lock-slot pools (`xingchi-concurrency/xingchiapi/` and `xingchi-concurrency/omniai/`, with dead-PID and stale-lease reclamation) so subagents, auxiliary `title`/`compaction` requests, and separate local OpenCode processes queue instead of hitting `Concurrency limit exceeded for user`. Holds each slot until the SSE stream finishes or cancels, and adds jittered retry backoff in `session.hook("retry")` if an upstream concurrency limit still occurs.
 4. **Encrypted history & stream recovery** — Maps upstream `invalid_encrypted_content`, `model turns`, and `会话模型已回复` errors on multi-turn `primary` requests to `context_length_exceeded` so OpenCode compacts and continues, detects truncated SSE streams, and stops retrying immediately on terminal auth/quota errors.
-5. **Strictly scoped to `xingchiapi`** — All hooks (`provider.transform`, `context`, `http.request`, `http.response`, `retry`, and `aisdk.hook("sdk")`) filter by `providerID === "xingchiapi"`. Other providers configured in OpenCode (such as `agentrouter`, `omniai`, or `turborouter`) are never throttled or force-compacted.
+5. **Strictly scoped to `xingchiapi` and `omniai`** — All hooks (`provider.transform`, `context`, `http.request`, `http.response`, `retry`, and `aisdk.hook("sdk")`) filter by `providerID` (`xingchiapi` / `omniai`). Other providers configured in OpenCode (such as `agentrouter`, `turborouter`, or `keyruo`) are never throttled or force-compacted.
 
 ---
 
@@ -24,7 +24,7 @@ An [OpenCode](https://opencode.ai) v2 plugin that handles **XingchiAPI** (`xingc
 1. Clone this repository into your OpenCode config directory (or anywhere on disk) and install its dependency:
 
 ```bash
-git clone https://github.com/pranav256/opencode-xingchi-recovery.git ~/.config/opencode/xingchi-recovery
+git clone https://github.com/pranav256/opencode-provider-recovery.git ~/.config/opencode/xingchi-recovery
 cd ~/.config/opencode/xingchi-recovery
 npm install
 ```

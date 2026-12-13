@@ -1,7 +1,7 @@
 {
-  "name": "opencode-xingchi-recovery",
-  "version": "1.0.0",
-  "description": "OpenCode plugin for XingchiAPI: turn-99 auto-compaction, encrypted-history recovery, and bounded transient retries scoped strictly to xingchiapi.",
+  "name": "opencode-provider-recovery",
+  "version": "1.1.0",
+  "description": "OpenCode plugin for XingchiAPI and OmniAI: turn-99 auto-compaction, per-provider concurrency limiting (10/5), encrypted-history recovery, and bounded transient retries.",
   "type": "module",
   "exports": {
     ".": "./index.js"
@@ -13,6 +13,7 @@
     "opencode",
     "opencode-plugin",
     "xingchiapi",
+    "omniai",
     "compaction",
     "ai-coding-agent"
   ],

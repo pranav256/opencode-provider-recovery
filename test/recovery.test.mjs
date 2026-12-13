@@ -7,6 +7,8 @@ import test from "node:test";
 import XingchiRecovery, {
   countInputTurns,
   createConcurrencyLimiter,
+  MANAGED_PROVIDER_IDS,
+  PROVIDER_CONCURRENCY_LIMITS,
   TURN_LIMIT,
   MAX_COMPLETED_TURNS,
   CONCURRENCY_LIMIT,
@@ -64,22 +66,45 @@ async function setup(t, upstream = globalThis.fetch) {
   const prevState = process.env.XDG_STATE_HOME;
   const tempState = mkdtempSync(path.join(os.tmpdir(), "xingchi-test-state-"));
   process.env.XDG_STATE_HOME = tempState;
-  const registered = {};
-  const hookOptions = {};
-  const edits = { models: {} };
+  const registeredByProvider = new Map();
+  const hookOptions = [];
+  const edits = { providers: {}, models: {} };
   const plugin = XingchiRecovery;
-  const xingchiModels = new Map([["gpt-6.1-sol", { modelID: "gpt-6.1-sol" }]]);
+  const providerModels = {
+    xingchiapi: new Map([["gpt-6.1-sol", { modelID: "gpt-6.1-sol" }]]),
+    omniai: new Map([["gpt-6.3-astra", { modelID: "gpt-6.3-astra" }]]),
+  };
+  const registerHook = (name, callback, opts) => {
+    const pid = opts?.providerID ?? "*";
+    hookOptions.push({ name, providerID: opts?.providerID });
+    let map = registeredByProvider.get(pid);
+    if (!map) {
+      map = {};
+      registeredByProvider.set(pid, map);
+    }
+    map[name] = callback;
+  };
   const ctx = {
     provider: { transform: async (callback) => {
       callback({
-        get: (id) => (id === "xingchiapi" ? { provider: { id }, models: xingchiModels } : undefined),
-        update: (id, update) => { edits.providerID = id; const record = { settings: {}, headers: {} }; update(record); edits.provider = record; },
-        models: { update: (id, modelID, update) => { edits.modelID = modelID; const record = { settings: {}, limit: {} }; update(record); edits.model = record; edits.models[modelID] = record; } },
+        get: (id) => (providerModels[id] ? { provider: { id }, models: providerModels[id] } : undefined),
+        update: (id, update) => {
+          const record = { settings: {}, headers: {} };
+          update(record);
+          edits.providers[id] = record;
+          if (id === "xingchiapi") { edits.providerID = id; edits.provider = record; }
+        },
+        models: { update: (id, modelID, update) => {
+          const record = { settings: {}, limit: {} };
+          update(record);
+          edits.models[`${id}:${modelID}`] = record;
+          if (id === "xingchiapi") { edits.modelID = modelID; edits.model = record; }
+        } },
       });
       return { dispose: async () => {} };
     } },
-    aisdk: { hook: async (name, callback, opts) => { registered.sdk = callback; hookOptions.sdk = opts; return { dispose: async () => {} }; } },
-    session: { hook: async (name, callback, opts) => { registered[name] = callback; hookOptions[name] = opts; return { dispose: async () => {} }; } },
+    aisdk: { hook: async (name, callback, opts) => { registerHook(name, callback, opts); return { dispose: async () => {} }; } },
+    session: { hook: async (name, callback, opts) => { registerHook(name, callback, opts); return { dispose: async () => {} }; } },
   };
   const dispose = await plugin.setup(ctx);
   t.after(async () => {
@@ -89,25 +114,36 @@ async function setup(t, upstream = globalThis.fetch) {
     rmSync(tempState, { recursive: true, force: true });
   });
   const options = { baseURL: "https://fixture.invalid/v1", fetch: upstream };
-  await registered.sdk({ model: { providerID: "xingchiapi" }, options });
-  return { edits, options, retry: registered.retry, hooks: registered, hookOptions };
+  const xingchiHooks = registeredByProvider.get("xingchiapi");
+  const omniaiHooks = registeredByProvider.get("omniai");
+  await xingchiHooks.sdk({ model: { providerID: "xingchiapi" }, options });
+  return { edits, options, retry: xingchiHooks.retry, hooks: xingchiHooks, omniaiHooks, hookOptions };
 }
 
-test("setup scopes all hooks to xingchiapi and configures turn-99 + concurrency-10", async (t) => {
+test("setup scopes all hooks to xingchiapi and omniai and configures turn-99 + concurrency limits", async (t) => {
+  assert.deepEqual(MANAGED_PROVIDER_IDS, ["xingchiapi", "omniai"]);
+  assert.deepEqual(PROVIDER_CONCURRENCY_LIMITS, { xingchiapi: 10, omniai: 5 });
   assert.equal(TURN_LIMIT, 99);
   assert.equal(MAX_COMPLETED_TURNS, 98);
   assert.equal(CONCURRENCY_LIMIT, 10);
   const { edits, options, hookOptions } = await setup(t);
-  assert.equal(edits.providerID, "xingchiapi");
-  assert.equal(edits.provider.settings.headerTimeout, 1920000);
-  assert.equal(edits.provider.settings.compaction.type, "summary");
-  assert.equal(edits.model.settings.store, false);
-  assert.equal(edits.model.settings.compaction.type, "summary");
+  for (const pid of ["xingchiapi", "omniai"]) {
+    assert.equal(edits.providers[pid].settings.headerTimeout, 1920000);
+    assert.equal(edits.providers[pid].settings.compaction.type, "summary");
+  }
+  assert.equal(edits.models["xingchiapi:gpt-6.1-sol"].settings.store, false);
+  assert.equal(edits.models["omniai:gpt-6.3-astra"].settings.store, false);
   assert.equal(edits.model.limit.context, 1000000);
   assert.equal(typeof options.fetch, "function");
-  for (const name of ["context", "http.request", "http.response", "retry", "sdk"]) {
-    assert.equal(hookOptions[name]?.providerID, "xingchiapi", `${name} hook must be scoped to xingchiapi`);
+  for (const pid of ["xingchiapi", "omniai"]) {
+    for (const name of ["context", "http.request", "http.response", "retry", "sdk"]) {
+      assert.ok(
+        hookOptions.some((h) => h.name === name && h.providerID === pid),
+        `${name} hook must be scoped to ${pid}`,
+      );
+    }
   }
+  assert.ok(hookOptions.every((h) => h.providerID === "xingchiapi" || h.providerID === "omniai"));
 });
 
 test("countInputTurns counts model turns instead of raw tool-call/result items", () => {
@@ -167,7 +203,7 @@ test("xingchiapi compacts on the 99th turn (98 completed turns) and never blocks
     await hooks["http.response"]({ ...evAux, response: new Response("ok", { status: 200 }) });
   }
 
-  for (const providerID of ["agentrouter", "omniai", "turborouter"]) {
+  for (const providerID of ["agentrouter", "turborouter", "keyruo"]) {
     const evOther = {
       sessionID: `ses_${providerID}`,
       kind: "primary",
@@ -177,6 +213,67 @@ test("xingchiapi compacts on the 99th turn (98 completed turns) and never blocks
     await hooks.context({ sessionID: `ses_${providerID}`, model: { providerID }, messages: contextMessages(150) });
     await hooks["http.request"](evOther);
     assert.equal(evOther.response, undefined, `${providerID} must not be enforced`);
+  }
+});
+
+test("omniai enforces turn-99 compaction and caps concurrent streams at 5 independently of xingchiapi", async (t) => {
+  const { hooks, omniaiHooks } = await setup(t);
+
+  // Fill all 10 xingchiapi concurrency slots
+  const held = [];
+  for (let i = 0; i < 10; i++) {
+    const ev = { sessionID: `x_${i}`, kind: "primary", model: { providerID: "xingchiapi" }, request: new Request(endpoint, { method: "POST", body: requestBody(2) }) };
+    await hooks["http.request"](ev);
+    held.push(ev);
+  }
+
+  // OmniAI must still proceed on its own 5-slot pool and queue the 6th+ stream
+  const omniControllers = [];
+  let omniActive = 0;
+  let omniPeak = 0;
+  const omniTasks = Array.from({ length: 7 }, (_, idx) => (async () => {
+    const reqEv = { sessionID: `omni_${idx}`, kind: "primary", model: { providerID: "omniai" }, request: new Request(endpoint, { method: "POST", body: requestBody(2) }) };
+    await omniaiHooks["http.request"](reqEv);
+    omniActive += 1;
+    omniPeak = Math.max(omniPeak, omniActive);
+    const stream = new ReadableStream({
+      start(controller) {
+        omniControllers.push(() => {
+          omniActive -= 1;
+          controller.enqueue(new TextEncoder().encode(frame({ type: "response.completed", response: { status: "completed" } })));
+          controller.close();
+        });
+      },
+    });
+    const resEv = { ...reqEv, response: new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } }) };
+    await omniaiHooks["http.response"](resEv);
+    const reader = resEv.response.body.getReader();
+    while (!(await reader.read()).done) {}
+  })());
+
+  while (omniControllers.length < 5) await delay(5);
+  await delay(30);
+  assert.equal(omniPeak, 5);
+  assert.equal(omniControllers.length, 5, "6th+ omniai requests must queue at limit 5");
+
+  let released = 0;
+  while (released < 7) {
+    while (released < omniControllers.length) omniControllers[released++]();
+    await delay(10);
+  }
+  await Promise.all(omniTasks);
+  assert.equal(omniPeak, 5);
+  assert.equal(omniActive, 0);
+
+  // OmniAI also compacts at turn 99 (98 completed turns)
+  await omniaiHooks.context({ sessionID: "omni_99", model: { providerID: "omniai" }, messages: contextMessages(98) });
+  const omni99 = { sessionID: "omni_99", kind: "primary", model: { providerID: "omniai" }, request: new Request(endpoint, { method: "POST", body: toolTurnsBody(98, 1) }) };
+  await omniaiHooks["http.request"](omni99);
+  assert.equal(omni99.response?.status, 400);
+  assert.equal((await omni99.response.json()).error.code, "context_length_exceeded");
+
+  for (const ev of held) {
+    await hooks["http.response"]({ ...ev, response: new Response("ok", { status: 200 }) });
   }
 });
 
